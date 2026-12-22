@@ -23,7 +23,7 @@ import cv2
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont, ImageTk
 
-from adaptfvc import __copyright__, __url__, __version__, dl, imagecache, suggest
+from adaptfvc import __copyright__, __url__, __version__, dl, goal, imagecache, suggest
 from adaptfvc.batch import run_batch, run_full
 from adaptfvc.core import (
     calculate_coverage,
@@ -133,6 +133,10 @@ class AnnotationApp:
         self.dl_on = tk.BooleanVar(value=False)
         self.dl_session = None           # いまの RF と同じ教師点で学習した U-Net。準備中・未使用なら None
         self._dl_job = None              # 学習中の依頼
+
+        # --- 教師点の目安（adaptfvc/goal.py） ---
+        self.goal_history = None         # 学習ごとの植被率（フォルダごと）
+        self._goal_job = None            # 計算中の (モデルの世代, 教師点の指紋, DL の有無)
 
         # --- 自動保存 ---
         self._autosave_after_id = None
@@ -267,7 +271,7 @@ class AnnotationApp:
     def setup_left_panel(self, parent):
         # ---- 1 学習データの準備 ----
         f1 = tk.LabelFrame(parent, text=" 1  学習データの準備 ", font=("Yu Gothic UI", 10, "bold"), padx=8, pady=6)
-        f1.pack(fill=tk.X, pady=(0, 8))
+        f1.pack(fill=tk.X, pady=(0, 4))
         self.annotation_class = tk.StringVar(value="plant")
         self.annotation_class.trace_add("write", lambda *a: self._reset_seq_state())
         self.annotation_class.trace_add("write", lambda *a: self._update_class_banner())
@@ -287,11 +291,17 @@ class AnnotationApp:
         self.image_annot_stats_label = tk.Label(f1, text="教師点を打った画像: 0 枚", font=("Yu Gothic UI", 8),
                                                 fg=UI_COLORS["note"])
         self.image_annot_stats_label.pack(anchor=tk.W)
-        self.seq_progress_label = tk.Label(f1, text="連続注釈: 0/5", font=("Yu Gothic UI", 9))
-        self.seq_progress_label.pack(anchor=tk.W, pady=(6, 0))
-        tk.Checkbutton(f1, text="連続注釈の直線補間 (X)", variable=self.seq_interp_enabled,
+        # 高さは2行に固定する（文が変わるたびに下のボタンが動かないように）。文に半角スペースを入れない（_note_label と同じ理由）
+        self.goal_label = tk.Label(f1, text="", font=("Yu Gothic UI", 9, "bold"), fg=UI_COLORS["accent"],
+                                   wraplength=250, justify=tk.LEFT, height=2, anchor=tk.NW)
+        self.goal_label.pack(anchor=tk.W, pady=(2, 0))
+        row0 = tk.Frame(f1)
+        row0.pack(fill=tk.X, pady=(4, 0))
+        tk.Checkbutton(row0, text="直線補間 (X)", variable=self.seq_interp_enabled,
                        command=lambda: self._slog("seq_toggle", on=bool(self.seq_interp_enabled.get()), source="button"),
-                       font=("Yu Gothic UI", 8)).pack(anchor=tk.W)
+                       font=("Yu Gothic UI", 8)).pack(side=tk.LEFT)
+        self.seq_progress_label = tk.Label(row0, text="連続注釈: 0/5", font=("Yu Gothic UI", 8))
+        self.seq_progress_label.pack(side=tk.LEFT, padx=(4, 0))
         row1 = tk.Frame(f1)
         row1.pack(fill=tk.X, pady=(6, 2))
         tk.Button(row1, text="直前を取り消し (Z)", command=self.undo_last_annotation).pack(
@@ -300,7 +310,7 @@ class AnnotationApp:
 
         # ---- 2 学習と確認 ----
         f2 = tk.LabelFrame(parent, text=" 2  学習と確認 ", font=("Yu Gothic UI", 10, "bold"), padx=8, pady=6)
-        f2.pack(fill=tk.X, pady=(0, 8))
+        f2.pack(fill=tk.X, pady=(0, 4))
         self.train_button = self._primary_button(f2, "学習 (T)", self.train_model_ui)
         self.train_button.pack(fill=tk.X, pady=(4, 2))
         self.model_status_label = tk.Label(f2, text="", font=("Yu Gothic UI", 8), fg=UI_COLORS["note"],
@@ -316,8 +326,7 @@ class AnnotationApp:
                        command=lambda: self._apply_inference_display(source="button"),
                        font=("Yu Gothic UI", 9)).pack(anchor=tk.W, pady=(6, 0))
         # 注記に半角スペースを入れない: Tk はスペースで折り返すため「ON」「OFF」の前後で変な改行になる
-        self._note_label(f2, "ONのあいだ画像を切り替えるたびに自動で推論して重ねます。"
-                             "OFFで素の画像に戻り、教師点を足す場所を見比べられます。").pack(anchor=tk.W)
+        self._note_label(f2, "ONのあいだ、画像を切り替えるたびに自動で推論します。").pack(anchor=tk.W)
         if self.dl_helper is not None:
             tk.Checkbutton(f2, text="DL 補助（土・水面の誤判定を除く）", variable=self.dl_on,
                            command=self._on_dl_toggle, font=("Yu Gothic UI", 9)).pack(anchor=tk.W, pady=(6, 0))
@@ -325,7 +334,7 @@ class AnnotationApp:
             self.dl_status_label.pack(anchor=tk.W)
             self._update_dl_status()
         tk.Button(f2, text="プレビュー（未注釈の画像 10 枚）", command=self.preview).pack(fill=tk.X, pady=(6, 2))
-        self._note_label(f2, "学習に使っていない画像で汎化を確認。うまく分類できていない画像を選んで教師点を足し、再学習。").pack(anchor=tk.W)
+        self._note_label(f2, "うまく分類できていない画像を選び、教師点を足して再学習。").pack(anchor=tk.W)
         self.latest_coverage_label = tk.Label(f2, text="最新の植被率: -",
                                               font=("Yu Gothic UI", 12, "bold"), fg=UI_COLORS["accent"])
         self.latest_coverage_label.pack(anchor=tk.W, pady=(6, 0))
@@ -334,8 +343,7 @@ class AnnotationApp:
         f3 = tk.LabelFrame(parent, text=" 3  全画像の処理 ", font=("Yu Gothic UI", 10, "bold"), padx=8, pady=6)
         f3.pack(fill=tk.X)
         self._primary_button(f3, "全画像を処理", self.process_all, big=True).pack(fill=tk.X, pady=(4, 2))
-        self._note_label(f3, "全画像を処理し、画像フォルダ内のadaptFVC/results/に判定画像・Excel・モデル・教師点を保存。").pack(anchor=tk.W)
-        self._small_button(f3, "出力フォルダを開く", self.open_output_folder).pack(fill=tk.X, pady=(4, 0))
+        self._small_button(f3, "出力フォルダを開く（adaptFVC/results）", self.open_output_folder).pack(fill=tk.X, pady=(4, 0))
 
     def _disable_widget_focus(self, widget):
         try:
@@ -463,6 +471,7 @@ class AnnotationApp:
         except Exception as e:
             print(f"縮小キャッシュの準備に失敗（原寸で続行）: {e}")
         self.image_paths = paths
+        self.goal_history = goal.History(os.path.join(self._app_dir("models"), "progress.json"))
 
         total = len(self.image_paths)
         if total <= 10:
@@ -886,7 +895,7 @@ class AnnotationApp:
         if self.seq_interp_enabled.get():
             self.seq_progress_label.config(text=f"連続注釈: {self.seq_count}/5")
         else:
-            self.seq_progress_label.config(text="連続注釈: OFF（1クリック=1画素）")
+            self.seq_progress_label.config(text="OFF（1クリック=1画素）")
 
     def set_annotation_class(self, cls, source="key"):
         """アノテーションするクラスを固定で指定する（Q=植物 / W=土壌）。トグルにすると今どちらか分からなくなるため"""
@@ -969,6 +978,92 @@ class AnnotationApp:
         self.plant_count_label.config(text=f"🌱 植物: {c_plant} クリック（{n_plant} 画素）")
         self.soil_count_label.config(text=f"🟫 土壌: {c_soil} クリック（{n_soil} 画素）")
         self.image_annot_stats_label.config(text=f"教師点を打った画像: {n_imgs} 枚")
+        self._update_goal()
+
+    # ---- 教師点の目安 ----
+    def _goal_key(self):
+        """いまのモデルの (教師点の指紋, DL の有無)"""
+        return dl.fingerprint(self.model_annotations, self.cache_long_side), self._active_dl() is not None
+
+    def _update_goal(self):
+        """次に何をすればよいかを1文で示す。目安を示すだけで、操作は止めない"""
+        lbl = getattr(self, "goal_label", None)
+        if lbl is None or not self.image_paths:
+            return
+        total, done = len(self.image_paths), min(goal.DONE_IMAGES, len(self.image_paths))
+        n_imgs = sum(1 for pts in self.annotations.values() if pts)
+        lack = goal.start_shortage(n_imgs, *count_clicks(self.annotations), total)
+        ok = False
+        if any(lack):
+            text = "学習の目安まで、あと" + "・".join(
+                f"{name}{n}{unit}" for name, n, unit in zip(("画像", "植物", "土壌"), lack, ("枚", "クリック", "クリック")) if n)
+        elif self.model is None or annotations_to_portable(self.annotations) != self.annotations_at_model:
+            text = "学習(T)できます。"
+            if n_imgs < done:
+                text += f"完了の目安まで、あと画像{done - n_imgs}枚"
+        elif n_imgs < done:
+            text = f"完了の目安まで、あと画像{done - n_imgs}枚。プレビューで選んで教師点を足します。"
+        elif self.dl_on.get() and self.dl_session is None:
+            text = "DLの学習後に、植被率の動きを調べます。"
+        else:
+            key = self._goal_key()
+            entry = self.goal_history.find(*key) if self.goal_history else None
+            change = self.goal_history.change(entry) if entry else None
+            if entry is None:
+                text = "植被率の動きを計算中..." if self._goal_job else "植被率の動きを計算できませんでした。"
+            elif change is not None:
+                ok = change[1] < goal.DONE_CHANGE
+                text = (f"十分です。{change[0]}枚足しても植被率の動きは平均{change[1]:.1f}pt。全画像を処理できます。" if ok else
+                        f"植被率が平均{change[1]:.1f}pt動きました（目安{goal.DONE_CHANGE:g}pt未満）。画像を足すか、処理に進めます。")
+            elif n_imgs >= total:
+                ok, text = True, "すべての画像に教師点があります。全画像を処理できます。"
+            else:
+                text = f"枚数は十分です。あと{goal.STEP_IMAGES}枚足して学習すると、値が落ち着いたか分かります。"
+        lbl.config(text=("✅" if ok else "👉") + text)
+
+    def _measure_goal(self):
+        """いまのモデルの植被率を裏で測って記録する。測り終えたモデルと、DL の準備中は何もしない"""
+        if self.model is None or not self.model_annotations or self.goal_history is None or (
+                self.dl_on.get() and self.dl_session is None):
+            self._update_goal()
+            return
+        key = self._goal_key()
+        job = (self._model_generation, *key)
+        if self.goal_history.find(*key) or self._goal_job == job:
+            self._update_goal()
+            return
+        self._goal_job, result = job, []
+        history, images = self.goal_history, list(self.model_annotations)
+        paths, model, session = goal.sample(self.image_paths), self.model, self._active_dl()
+
+        def worker():
+            try:
+                result.append(goal.measure(paths, model, session))
+            except Exception as e:
+                print(f"植被率の動きを計算できません: {e}")
+                result.append(None)
+
+        def poll():
+            if self._goal_job != job:            # 学習し直した・フォルダを変えた
+                return
+            if not result:
+                self.root.after(200, poll)
+                return
+            self._goal_job = None
+            if result[0]:
+                try:
+                    history.add(*key, images, result[0])
+                except OSError as e:
+                    print(f"植被率の動きを保存できません: {e}")
+                entry = history.find(*key)
+                change = history.change(entry) if entry else None
+                self._slog("goal", n_images=len(images), dl=key[1], added=change and change[0],
+                           change_pt=change and round(change[1], 2), round=self.loop_round)
+            self._update_goal()
+
+        threading.Thread(target=worker, daemon=True).start()
+        self._update_goal()
+        self.root.after(200, poll)
 
     def undo_last_annotation(self, source="button"):
         path = self.current_image_path
@@ -996,6 +1091,7 @@ class AnnotationApp:
     def _on_model_changed(self):
         self.infer_cache = {}
         self._model_generation += 1
+        self._goal_job = None
         self._infer_pending = None
 
     def toggle_inference_display(self, source="key"):
@@ -1162,7 +1258,7 @@ class AnnotationApp:
             elif self.model is None:
                 text = "ON。学習(T)のあと、続けてDLも学習します（約1分）。"
             elif self.dl_session is not None:
-                text = "適用中。赤=植物（RFとDLの両方が植物）。黄=DLだけ、青=RFだけが植物とした塊で、植物に数えません。誤りならそこに教師点を打ちます。"
+                text = "適用中。赤=植物。黄=DLだけ・青=RFだけの塊は植物に数えません（誤りなら教師点を打つ）。"
             else:
                 text = "DLを準備中...（この間の表示はRFだけの判定）"
         lbl.config(text=text, fg=UI_COLORS["warn"] if warn else UI_COLORS["note"])
@@ -1187,6 +1283,7 @@ class AnnotationApp:
         """判定方法が変わったので、表示中の推論をやり直す"""
         self._on_model_changed()
         self._update_dl_status()
+        self._measure_goal()
         if self.current_image_path:
             self.display_image(self.current_image_path)
 
@@ -1326,6 +1423,7 @@ class AnnotationApp:
         self._autosave_model()
         self._update_model_status()
         self._prepare_dl()
+        self._measure_goal()
         return True
 
     def _models_dir(self):
@@ -1494,6 +1592,7 @@ class AnnotationApp:
                                              "色だけ（RF）で判定するため、植被率は前回と変わります。")
         self._slog("model_load", source=source, kind=loaded.get("kind"), usable=ok,
                    n_matched=len(matched), n_unmatched=len(unmatched), file=os.path.basename(file) if file else None)
+        self._measure_goal()
         self.update_annotation_counts()
         self.display_thumbnails()
         self._update_model_status()

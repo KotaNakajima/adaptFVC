@@ -80,6 +80,7 @@ adaptFVC.exe --batch <画像フォルダ> --model <model.pkl または annotatio
 ```bat
 python tests\equivalence_harness.py check
 python tests\e2e_v3.py
+python tests\e2e_goal.py
 ```
 
 - `equivalence_harness.py`: 合成画像を使って、計算コアの結果（マスク・植被率・特徴量・ワーカーの出力・モデルの保存と読込）を
@@ -87,6 +88,7 @@ python tests\e2e_v3.py
 - `e2e_v3.py`: 実際のアプリの画面を動かして、フォルダの読み込み → 教師点 → 学習 → 自動保存 → 推論表示 → 読込 → プレビュー →
   全画像の処理 → 復元 → 透明画素 → 画面を開かない処理までを確かめる。
   `test_smoke/` に植物と土の写った圃場画像を拡張子 `.JPG` で**ちょうど 10 枚**置いて実行する（画像はリポジトリに含めない）
+- `e2e_goal.py`: 教師点の目安（開始と完了の基準。`adaptfvc/goal.py`）の表示を、合成画像で確かめる
 
 ## 取扱説明書の図
 
@@ -112,7 +114,7 @@ python tests\e2e_v3.py
 
 - [ ] `pip-audit -r requirements-app-lock.txt --no-deps --disable-pip` で既知の脆弱性が無い
 - [ ] `python tests\equivalence_harness.py check` が OK
-- [ ] `python tests\e2e_v3.py` が全 PASS
+- [ ] `python tests\e2e_v3.py` と `python tests\e2e_goal.py` が全 PASS
 - [ ] ビルドログに `Library not found` 警告が無い
 - [ ] 実行ファイルを**ビルド環境の無い PC**（または PATH から Python を外した状態）で起動できる
 - [ ] `--batch` で 12 枚を超えるフォルダの全画像の処理が通る（frozen + multiprocessing）

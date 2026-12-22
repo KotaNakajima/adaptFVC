@@ -44,41 +44,45 @@ def mark(overlay, rf_only, dl_only):
     return Image.fromarray(a)
 
 
-def scores(paths, model, mask_dir, progress=None):
-    """{画像: (RF だけの塊の割合%, DL だけの塊の割合%)}。読めない画像は含めない"""
-    out, chunk, size = {}, [], 0
+def masks(paths, model, mask_dir=None, progress=None):
+    """(画像, RF のマスク, DL のマスク, 有効画素) を順に返す。大きい画像は間引く。読めない画像は返さない。
+    mask_dir が無ければ DL のマスクは None"""
+    chunk, size = [], 0
 
     def flush():
         # 色ごとに1回だけ判定すればよいので、複数の画像をまとめて RF に渡す（1枚ずつより速く、結果は同じ）
         flat = predict_mask(np.concatenate([c[1].reshape(-1, 1, 3) for c in chunk]), model)[:, 0]
         at = 0
         for path, img, valid, dl_mask in chunk:
-            n = dl_mask.size
-            rf = flat[at:at + n].reshape(dl_mask.shape) & valid
+            n = valid.size
+            yield path, flat[at:at + n].reshape(valid.shape) & valid, None if dl_mask is None else dl_mask & valid, valid
             at += n
-            total = max(1, np.count_nonzero(valid))
-            out[path] = tuple(100.0 * np.count_nonzero(m) / total for m in disagreement(rf, dl_mask & valid))
         chunk.clear()
 
     for i, path in enumerate(paths, 1):
         try:
             img, valid = load_image(path)
-            dl_mask = read_mask(mask_dir, path)
+            dl_mask = read_mask(mask_dir, path) if mask_dir else None
         except Exception:
             continue
         s = -(-max(img.shape[:2]) // WORK_SIDE)
-        img, dl_mask = img[::s, ::s], dl_mask[::s, ::s]
-        valid = np.ones(dl_mask.shape, bool) if valid is None else valid[::s, ::s]
-        chunk.append((path, img, valid, dl_mask))
-        size += dl_mask.size
+        img = img[::s, ::s]
+        valid = np.ones(img.shape[:2], bool) if valid is None else valid[::s, ::s]
+        chunk.append((path, img, valid, None if dl_mask is None else dl_mask[::s, ::s]))
+        size += valid.size
         if size >= CHUNK_PIXELS:
-            flush()
+            yield from flush()
             size = 0
             if progress:
                 progress(i, len(paths))
     if chunk:
-        flush()
-    return out
+        yield from flush()
+
+
+def scores(paths, model, mask_dir, progress=None):
+    """{画像: (RF だけの塊の割合%, DL だけの塊の割合%)}。読めない画像は含めない"""
+    return {path: tuple(100.0 * np.count_nonzero(m) / max(1, np.count_nonzero(valid)) for m in disagreement(rf, dl_mask))
+            for path, rf, dl_mask, valid in masks(paths, model, mask_dir, progress)}
 
 
 def suggest(paths, model, session, n=10, progress=None):
