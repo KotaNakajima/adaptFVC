@@ -23,6 +23,7 @@ from adaptfvc.core import (
     segment_image_with_method,
     valid_fraction,
 )
+from adaptfvc.dl import read_mask
 
 
 def prepare_resized_task(args):
@@ -53,12 +54,14 @@ _global_model = None
 _global_mode = "Lab"
 _global_segmentation_method = "svm"
 _global_include_exg = False
+_global_dl_mask_dir = None
 
 
-def _init_worker(model, mode="Lab", segmentation_method="svm", include_exg=False):
+def _init_worker(model, mode="Lab", segmentation_method="svm", include_exg=False, dl_mask_dir=None):
     """ワーカープロセスの初期化関数。モデルをグローバル変数として保持する。
-    mode / segmentation_method / include_exg は旧 process_image_task（研究用）だけが使う"""
-    global _global_model, _global_mode, _global_segmentation_method, _global_include_exg
+    mode / segmentation_method / include_exg は旧 process_image_task（研究用）だけが使う。
+    dl_mask_dir を渡すと、process_image_v3 はそこにある DL のマスクとの共通部分を植生とする"""
+    global _global_model, _global_mode, _global_segmentation_method, _global_include_exg, _global_dl_mask_dir
     # ワーカー内の predict は 1 スレッドで十分（joblib がデーモンプロセス内で並列化できず
     # 毎回 UserWarning を出すため、ワーカー側のコピーだけ n_jobs=1 にする。結果は不変）
     if model is not None and hasattr(model, "n_jobs") and multiprocessing.current_process().daemon:
@@ -70,6 +73,7 @@ def _init_worker(model, mode="Lab", segmentation_method="svm", include_exg=False
     _global_mode = mode
     _global_segmentation_method = segmentation_method
     _global_include_exg = include_exg
+    _global_dl_mask_dir = dl_mask_dir
 
 
 def process_image_v3(image_path, output_folder):
@@ -82,6 +86,8 @@ def process_image_v3(image_path, output_folder):
     try:
         img_bgr, valid = load_image(image_path)
         mask = segment_image(img_bgr, _global_model, valid)
+        if _global_dl_mask_dir is not None:
+            mask &= read_mask(_global_dl_mask_dir, image_path)
         coverage_rate = calculate_coverage(mask, valid)
         vf = valid_fraction(valid)
         if coverage_rate is None:

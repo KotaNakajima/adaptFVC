@@ -9,6 +9,7 @@ multiprocessing を使うため、freeze_support() を必ず最初に呼ぶこ�
     adaptFVC                                  GUI を起動
     adaptFVC --batch <画像フォルダ> --model <model.pkl | annotations.json>
                                               GUI なしで全画像の処理（配布版の動作確認・自動化用）
+                                              --dl を付けると DL 補助も使う（adaptfvc/dl.py）
 """
 
 import argparse
@@ -27,10 +28,41 @@ def _icon_path():
     return path if os.path.exists(path) else None
 
 
-def run_batch_cli(image_folder, model_file, out_dir=None):
+def _prepare_dl_cli(image_folder, paths, model_file, portable, long_side):
+    """モデルの隣に対応する DL の重みがあれば使い、無ければ教師点から学習する。使えなければ None"""
+    from adaptfvc import dl, imagecache
+    from adaptfvc.modelio import portable_to_annotations
+
+    config = dl.load_config()
+    if config is None:
+        print(f"DL 補助を使えません。{dl.assets_dir()} を確認してください（adaptfvc/dl.py）")
+        return None
+    cache = imagecache.app_dir(image_folder, "cache", "dl_masks", make=True)
+    trained = dl.DLModel.open(dl.weights_beside(model_file), portable, long_side)
+    helper = dl.DLHelper(config)
+    if trained is not None:
+        print(f"DL の重みをそのまま使用: {trained.path}")
+        return dl.Session(helper, trained, cache)
+    annotations, _, unmatched = portable_to_annotations(portable, paths)
+    if unmatched or not annotations:
+        print("教師点の画像がこのフォルダに揃っていないため、DL を学習できません")
+        return None
+    weights = os.path.join(cache, "batch_dl.npz")
+    job = helper.train(annotations, portable, weights, long_side).wait(
+        lambda n, total: print(f"DL の学習: {n}/{total}", end="\r"))
+    print()
+    trained = dl.DLModel.open(weights, portable, long_side) if job.ok else None
+    if trained is None:
+        print(f"DL の学習に失敗しました: {job.error}")
+        helper.close()
+        return None
+    return dl.Session(helper, trained, cache)
+
+
+def run_batch_cli(image_folder, model_file, out_dir=None, use_dl=False):
     """GUI を使わずに全画像の処理を行う。モデルが今の環境で使えなければ同梱の教師点から学習し直す"""
     from datetime import datetime
-    from adaptfvc import imagecache
+    from adaptfvc import dl, imagecache
     from adaptfvc.batch import run_full
     from adaptfvc.core import extract_training_pixels, train_rf
     from adaptfvc.modelio import load_model_file, model_is_usable, portable_to_annotations
@@ -65,11 +97,23 @@ def run_batch_cli(image_folder, model_file, out_dir=None):
             return 2
         model = train_rf(X, y)
 
+    session = None
+    if use_dl:
+        session = _prepare_dl_cli(image_folder, paths, model_file, portable, long_side)
+        if session is None:
+            return 2
+    elif os.path.exists(dl.weights_beside(model_file)):
+        print("注意: モデルの隣に DL の重みがありますが、使っていません（使うには --dl）")
+
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
     run_dir = out_dir or imagecache.app_dir(image_folder, "results", f"run_{ts}")
-    out = run_full(image_folder, paths, model, portable, run_dir,
-                   progress=lambda s: print(s, end="\r") if s else print(),
-                   extra_meta={"resize_long_side": long_side, "source_model_file": model_file})
+    try:
+        out = run_full(image_folder, paths, model, portable, run_dir,
+                       progress=lambda s: print(s, end="\r") if s else print(),
+                       extra_meta={"resize_long_side": long_side, "source_model_file": model_file}, dl=session)
+    finally:
+        if session is not None:
+            session.helper.close()
     n_ok = sum(1 for r in out["results"] if r[2] is None)
     print(f"完了: {n_ok}/{len(paths)} 枚 ({out['duration_s']}s)\n結果: {run_dir}")
     # windowed（console=False）でビルドした exe にはコンソールが無く、print は捨てられる。
@@ -90,12 +134,13 @@ def run(argv=None):
     parser.add_argument("--batch", metavar="FOLDER", help="GUI なしで FOLDER 内の全画像を処理する")
     parser.add_argument("--model", metavar="FILE", help="--batch で使うモデル (.pkl) または教師点 (.json)")
     parser.add_argument("--out", metavar="DIR", help="--batch の出力先（省略時は FOLDER/adaptFVC/results/run_<日時>）")
+    parser.add_argument("--dl", action="store_true", help="--batch で DL 補助も使う（dl_assets/ が必要）")
     args = parser.parse_args(argv)
 
     if args.batch:
         if not args.model:
             parser.error("--batch には --model が必要です")
-        return run_batch_cli(args.batch, args.model, args.out)
+        return run_batch_cli(args.batch, args.model, args.out, use_dl=args.dl)
 
     import tkinter as tk
     from adaptfvc.gui import AnnotationApp

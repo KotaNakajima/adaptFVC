@@ -7,6 +7,7 @@
     vegetation_coverage_<日時>.xlsx 植被率一覧（シート「結果」「モデル情報」）
     model_<日時>.pkl               使用モデル（教師点・設定・環境を同梱したバンドル）
     annotations_<日時>.json        教師点（人が読める形）
+    model_<日時>_dl.npz            DL 補助を使ったときだけ: 追加学習した U-Net の重み
     run_metadata.json              解析条件・環境・教師点概要
 """
 
@@ -30,14 +31,17 @@ from adaptfvc.modelio import (
     save_model_bundle,
     training_config,
 )
+from adaptfvc.dl import RULE, copy_weights, weights_beside
 from adaptfvc.workers import _init_worker, process_image_v3
 
 
 SEQUENTIAL_MAX = 12   # これ以下の枚数はプロセスを起動せず、その場で順に処理する
 
 
-def run_batch(image_paths, model, output_folder, progress=None, title="全画像の処理"):
+def run_batch(image_paths, model, output_folder, progress=None, title="全画像の処理", dl=None):
     """画像リストを推論し、判定画像を output_folder に保存する。
+
+    dl（adaptfvc.dl.Session）を渡すと、先に DL が全画像を判定し、RF との共通部分を植生とする。
 
     枚数が少ないときは単一プロセスで順に処理する。Windows の spawn 方式ではワーカーごとに
     numpy / OpenCV / scikit-learn の import からやり直すため、プロセス起動だけで数十秒かかり、
@@ -50,9 +54,13 @@ def run_batch(image_paths, model, output_folder, progress=None, title="全画像
     num_images = len(image_paths)
     if num_images == 0:
         return []
+    mask_dir = None
+    if dl is not None:
+        dl.ensure_masks(image_paths, tick=(lambda n, _: progress(f"{title}: DL の判定 {n}/{num_images}")) if progress else None)
+        mask_dir = dl.mask_dir
     results = []
     if num_images <= SEQUENTIAL_MAX:
-        _init_worker(model)
+        _init_worker(model, dl_mask_dir=mask_dir)
         for p in image_paths:
             results.append(process_image_v3(p, output_folder))
             if progress:
@@ -63,7 +71,8 @@ def run_batch(image_paths, model, output_folder, progress=None, title="全画像
     num_cores = max(1, min(multiprocessing.cpu_count() - 1, num_images))
     chunksize = max(1, num_images // (num_cores * 4)) if num_images >= 20 else 1
     task = partial(process_image_v3, output_folder=output_folder)
-    with multiprocessing.Pool(processes=num_cores, initializer=_init_worker, initargs=(model,)) as pool:
+    with multiprocessing.Pool(processes=num_cores, initializer=_init_worker,
+                              initargs=(model, "Lab", "svm", False, mask_dir)) as pool:
         it = (pool.imap_unordered(task, image_paths, chunksize=chunksize)
               if num_images >= 20 else pool.imap_unordered(task, image_paths))
         for result in it:
@@ -134,7 +143,7 @@ def write_excel_report(results, excel_path, info_rows):
 
 
 def run_full(image_folder, image_paths, model, portable_annotations, run_dir,
-             progress=None, extra_meta=None, title="全画像の処理"):
+             progress=None, extra_meta=None, title="全画像の処理", dl=None):
     """全画像の処理の一式を run_dir に書き出す。
 
     Returns:
@@ -144,13 +153,15 @@ def run_full(image_folder, image_paths, model, portable_annotations, run_dir,
     os.makedirs(run_dir, exist_ok=True)
     overlays = os.path.join(run_dir, "overlays")
     t0 = time.time()
-    results = run_batch(image_paths, model, overlays, progress=progress, title=title)
+    results = run_batch(image_paths, model, overlays, progress=progress, title=title, dl=dl)
     duration = round(time.time() - t0, 1)
 
     extra = dict(extra_meta or {})
     extra.update({"image_folder": image_folder, "timestamp": timestamp})
     model_path = os.path.join(run_dir, f"model_{timestamp}.pkl")
     save_model_bundle(model_path, model, portable_annotations, extra)
+    if dl is not None:
+        copy_weights(dl.model.path, weights_beside(model_path))
     ann_path = os.path.join(run_dir, f"annotations_{timestamp}.json")
     save_annotations_json(ann_path, portable_annotations, extra)
 
@@ -176,6 +187,8 @@ def run_full(image_folder, image_paths, model, portable_annotations, run_dir,
         ("numpy / OpenCV", f"{env['numpy']} / {env['opencv']}"),
         ("Python / OS", f"{env['python']} / {env['platform']}"),
     ]
+    if dl is not None:
+        info_rows[4:4] = [("DL 補助", f"あり（{RULE}）"), ("DL の重みファイル", os.path.basename(weights_beside(model_path)))]
     excel_path = os.path.join(run_dir, f"vegetation_coverage_{timestamp}.xlsx")
     write_excel_report(results, excel_path, info_rows)
 
@@ -200,6 +213,8 @@ def run_full(image_folder, image_paths, model, portable_annotations, run_dir,
         },
         "annotations_summary": summary,
     }
+    if dl is not None:
+        meta["dl"] = {**dl.model.meta, "weights_path": weights_beside(model_path)}
     meta_path = os.path.join(run_dir, "run_metadata.json")
     with open(meta_path, "w", encoding="utf-8") as f:
         json.dump(meta, f, ensure_ascii=False, indent=2)

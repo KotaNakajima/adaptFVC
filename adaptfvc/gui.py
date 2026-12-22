@@ -23,7 +23,7 @@ import cv2
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont, ImageTk
 
-from adaptfvc import __copyright__, __url__, __version__, imagecache
+from adaptfvc import __copyright__, __url__, __version__, dl, imagecache, suggest
 from adaptfvc.batch import run_batch, run_full
 from adaptfvc.core import (
     calculate_coverage,
@@ -126,6 +126,13 @@ class AnnotationApp:
         self._infer_running = None
         self._infer_pending = None
         self._infer_result = None
+
+        # --- DL 補助（dl_assets/ がある PC だけ。無ければ画面にも出さない） ---
+        dl_config = dl.load_config()
+        self.dl_helper = dl.DLHelper(dl_config) if dl_config else None
+        self.dl_on = tk.BooleanVar(value=False)
+        self.dl_session = None           # いまの RF と同じ教師点で学習した U-Net。準備中・未使用なら None
+        self._dl_job = None              # 学習中の依頼
 
         # --- 自動保存 ---
         self._autosave_after_id = None
@@ -311,6 +318,12 @@ class AnnotationApp:
         # 注記に半角スペースを入れない: Tk はスペースで折り返すため「ON」「OFF」の前後で変な改行になる
         self._note_label(f2, "ONのあいだ画像を切り替えるたびに自動で推論して重ねます。"
                              "OFFで素の画像に戻り、教師点を足す場所を見比べられます。").pack(anchor=tk.W)
+        if self.dl_helper is not None:
+            tk.Checkbutton(f2, text="DL 補助（土・水面の誤判定を除く）", variable=self.dl_on,
+                           command=self._on_dl_toggle, font=("Yu Gothic UI", 9)).pack(anchor=tk.W, pady=(6, 0))
+            self.dl_status_label = self._note_label(f2, "")
+            self.dl_status_label.pack(anchor=tk.W)
+            self._update_dl_status()
         tk.Button(f2, text="プレビュー（未注釈の画像 10 枚）", command=self.preview).pack(fill=tk.X, pady=(6, 2))
         self._note_label(f2, "学習に使っていない画像で汎化を確認。うまく分類できていない画像を選んで教師点を足し、再学習。").pack(anchor=tk.W)
         self.latest_coverage_label = tk.Label(f2, text="最新の植被率: -",
@@ -439,6 +452,7 @@ class AnnotationApp:
         self.loop_round, self.preview_count = 0, 0
         self.show_inference.set(False)
         self._on_model_changed()
+        self._drop_dl()
         self.cache_long_side = None
         self._cancel_autosave()
 
@@ -1016,7 +1030,8 @@ class AnnotationApp:
             lbl.config(text="推論表示: ON (Space)" + ("" if self._model_ready() else "  モデル未学習"),
                        fg=UI_COLORS["accent"])
         else:
-            lbl.config(text=f"推論表示: ON  植被率 {coverage:.1f}%" + ("（縮小推定）" if capped else ""),
+            rf_only = "  ※RF だけの判定（DL 準備中）" if self.dl_on.get() and self.dl_session is None else ""
+            lbl.config(text=f"推論表示: ON  植被率 {coverage:.1f}%" + ("（縮小推定）" if capped else "") + rf_only,
                        fg=UI_COLORS["accent"])
 
     def _update_model_status(self):
@@ -1032,7 +1047,7 @@ class AnnotationApp:
             saved = "（自動保存済み）" if mi.get("saved") else ""
             lbl.config(text=f"モデル: {src} {when}  植物 {mi.get('n_plant', '?')} / 土壌 {mi.get('n_soil', '?')} 画素 {saved}")
 
-    def _generate_overlay(self, image_path, max_long_side=None, model=None):
+    def _generate_overlay(self, image_path, max_long_side=None, model=None, dl_session=None):
         """1枚を推論してオーバーレイ画像と植被率を返す（別スレッドから呼ばれる。tk には触らない）"""
         model = model if model is not None else self.model
         img_bgr, valid = load_image(image_path)
@@ -1046,12 +1061,28 @@ class AnnotationApp:
                 valid = cv2.resize(valid.astype(np.uint8), size, interpolation=cv2.INTER_NEAREST).astype(bool)
             capped = True
         mask = segment_image(img_bgr, model, valid)
+        marks = None
+        if dl_session is not None:
+            # DL は常に作業画像の解像度で判定する（学習と同じ大きさで見せるため）。表示用の縮小にはマスクを合わせる
+            dl_mask = dl_session.mask(image_path)
+            if capped:
+                dl_mask = cv2.resize(dl_mask.astype(np.uint8), size, interpolation=cv2.INTER_NEAREST).astype(bool)
+            if valid is not None:
+                dl_mask &= valid
+            marks = suggest.disagreement(mask, dl_mask)
+            mask &= dl_mask
         coverage = calculate_coverage(mask, valid)
         if coverage is None:
             raise ValueError("有効画素がありません（全面が透明）")
         if capped:
             mask = cv2.resize(mask.astype(np.uint8), (w0, h0), interpolation=cv2.INTER_NEAREST).astype(bool)
-        return create_overlay_from_mask(mask), coverage, capped
+            if marks is not None:
+                marks = [cv2.resize(m.astype(np.uint8), (w0, h0), interpolation=cv2.INTER_NEAREST).astype(bool)
+                         for m in marks]
+        overlay = create_overlay_from_mask(mask)
+        if marks is not None:
+            overlay = suggest.mark(overlay, *marks)
+        return overlay, coverage, capped
 
     def _request_inference(self, path, auto=False, force=False):
         """推論を要求する。推論中なら「最新の要求」だけ覚えて終わり次第まわす"""
@@ -1072,13 +1103,14 @@ class AnnotationApp:
         self._infer_result = None
         generation = self._model_generation
         model = self.model
+        dl_session = self._active_dl()
         self._update_infer_status(busy=True)
 
         def worker():
             t0 = time.time()
             try:
                 overlay_img, coverage, capped = self._generate_overlay(
-                    path, max_long_side=self.INFER_MAX_LONG_SIDE, model=model)
+                    path, max_long_side=self.INFER_MAX_LONG_SIDE, model=model, dl_session=dl_session)
                 err = None
             except Exception as e:
                 overlay_img, coverage, capped, err = None, None, False, e
@@ -1115,10 +1147,135 @@ class AnnotationApp:
         self.root.after(100, poll)
 
     # ==========================================================
+    # DL 補助（U-Net）。RF と U-Net の両方が植物とした画素だけを植物にする
+    # ==========================================================
+    def _active_dl(self):
+        return self.dl_session if self.dl_on.get() else None
+
+    def _update_dl_status(self, text=None, warn=False):
+        lbl = getattr(self, "dl_status_label", None)
+        if lbl is None:
+            return
+        if text is None:
+            if not self.dl_on.get():
+                text = "OFF。色だけ（RF）で判定します。"
+            elif self.model is None:
+                text = "ON。学習(T)のあと、続けてDLも学習します（約1分）。"
+            elif self.dl_session is not None:
+                text = "適用中。赤=植物（RFとDLの両方が植物）。黄=DLだけ、青=RFだけが植物とした塊で、植物に数えません。誤りならそこに教師点を打ちます。"
+            else:
+                text = "DLを準備中...（この間の表示はRFだけの判定）"
+        lbl.config(text=text, fg=UI_COLORS["warn"] if warn else UI_COLORS["note"])
+
+    def _on_dl_toggle(self):
+        if self._busy:                   # 処理の途中で判定方法が変わらないように
+            self.dl_on.set(not self.dl_on.get())
+            return
+        self._slog("dl_toggle", on=bool(self.dl_on.get()))
+        if self.dl_on.get() and self.dl_session is None:
+            self._prepare_dl()
+        elif not self.dl_on.get():
+            self._cancel_dl_job()
+        self._refresh_after_dl()
+
+    def _cancel_dl_job(self):
+        job, self._dl_job = self._dl_job, None
+        if job is not None:
+            self.dl_helper.cancel(job)
+
+    def _refresh_after_dl(self):
+        """判定方法が変わったので、表示中の推論をやり直す"""
+        self._on_model_changed()
+        self._update_dl_status()
+        if self.current_image_path:
+            self.display_image(self.current_image_path)
+
+    def _drop_dl(self):
+        """RF のモデルが変わった・無くなった。前の DL は使わない"""
+        if self.dl_helper is not None:
+            self._cancel_dl_job()
+            self.dl_session = None
+            self._update_dl_status()
+
+    def _use_dl(self, model):
+        cache = self._app_dir("cache", "dl_masks")
+        self.dl_session = dl.Session(self.dl_helper, model, cache)
+        dl.clean_masks(cache, keep=model.id)
+
+    def _prepare_dl(self, beside=None):
+        """いまの RF と同じ教師点の DL を用意する。保存済みの重みがあれば使い、無ければ裏で学習する。
+        beside: 読み込んだモデル (.pkl) のパス。隣に対応する重みがあれば、DL 補助を ON にして使う"""
+        self._drop_dl()
+        if self.dl_helper is None or self.model is None:
+            return
+        portable, latest = self.model_annotations, dl.weights_beside(os.path.join(self._models_dir(), "model_latest.pkl"))
+        saved = dl.DLModel.open(dl.weights_beside(beside), portable, self.cache_long_side) if beside else None
+        if saved is not None:
+            self.dl_on.set(True)
+            try:
+                dl.copy_weights(saved.path, latest)
+            except OSError as e:
+                print(f"DL の重みの自動保存に失敗: {e}")
+        if not self.dl_on.get():
+            self._update_dl_status()
+            return
+        ready = dl.DLModel.open(latest, portable, self.cache_long_side) or saved
+        if ready is not None:
+            self._use_dl(ready)
+            self._update_dl_status()
+            return
+        annotations, _, unmatched = portable_to_annotations(portable, self.image_paths)
+        if unmatched or not annotations:
+            self.dl_on.set(False)
+            self._update_dl_status()
+            messagebox.showwarning("DL 補助", "いまのモデルの教師点は、このフォルダに無い画像のものを含むため、DL を学習できません。\n"
+                                             "DL 補助を OFF にしました。このフォルダの画像に教師点を打って学習(T)したあとで、ON にしてください。")
+            return
+        job = self._dl_job = self.dl_helper.train(annotations, portable, latest, self.cache_long_side)
+        long_side = self.cache_long_side
+
+        def poll():
+            if self._dl_job is not job:          # 学習し直した・OFF にした
+                return
+            if not job.done.is_set():
+                n, total = job.progress
+                self._update_dl_status(f"DLを学習中 {n}/{total}（この間の表示はRFだけの判定）" if total
+                                       else "DLを起動中...（この間の表示はRFだけの判定）")
+                self.root.after(200, poll)
+                return
+            self._dl_job = None
+            trained = dl.DLModel.open(latest, portable, long_side) if job.ok else None
+            self._slog("dl_train", ok=trained is not None, duration_s=round(time.time() - job.t0, 1),
+                       error=job.error, round=self.loop_round)
+            if trained is None:
+                self.dl_on.set(False)
+                self._refresh_after_dl()
+                self._update_dl_status("DLの学習に失敗したためOFFにしました。", warn=True)
+                messagebox.showerror("DL 補助", "DL の学習に失敗しました。色だけ（RF）の判定に戻します。\n\n" + job.error)
+                return
+            self._use_dl(trained)
+            self._refresh_after_dl()
+
+        poll()
+
+    def _wait_for_dl(self):
+        """DL の学習中なら終わるまで待つ。DL 補助が ON のまま用意できなかったら False"""
+        wanted = self.dl_on.get()
+        self._busy = True
+        try:
+            while self._dl_job is not None:
+                self._show_batch_progress("DL の学習が終わるのを待っています...")
+                time.sleep(0.05)
+        finally:
+            self._busy = False
+            self._show_batch_progress("")
+        return not wanted or self._active_dl() is not None
+
+    # ==========================================================
     # 学習・自動保存・モデル読込
     # ==========================================================
     def train_model_ui(self, source="button"):
-        if getattr(self, "_training", False):
+        if getattr(self, "_training", False) or (self._busy and self.dl_on.get()):
             return
         self._training = True
         try:
@@ -1168,6 +1325,7 @@ class AnnotationApp:
         self._on_model_changed()
         self._autosave_model()
         self._update_model_status()
+        self._prepare_dl()
         return True
 
     def _models_dir(self):
@@ -1242,17 +1400,20 @@ class AnnotationApp:
         # 教師点は常に自動保存の JSON（最後にクリックした時点）から戻す。保存済みモデルは、
         # 同梱の教師点が JSON と同じとき（＝学習のあとに教師点を変えていないとき）だけ使い、
         # 違えば JSON の教師点から学習し直す。以前は学習後に打った教師点が復元で失われていた
-        model_path = os.path.join(self._app_dir("models"), "model_latest.pkl")
+        model_path, model_file = os.path.join(self._app_dir("models"), "model_latest.pkl"), None
         if os.path.exists(model_path):
             try:
                 bundle = load_model_file(model_path)
                 if bundle.get("annotations") == portable:
-                    loaded = bundle
+                    loaded, model_file = bundle, model_path
                 else:
                     print("学習のあとに教師点が変わっているため、教師点から学習し直します")
+                    if self.dl_helper is not None and dl.DLModel.open(
+                            dl.weights_beside(model_path), bundle.get("annotations", {}), self.cache_long_side):
+                        self.dl_on.set(True)     # 前回 DL 補助を使っていた。RF に続けて DL も学習し直す
             except Exception as e:
                 print(f"model_latest.pkl を読めません（教師点から学習し直します）: {e}")
-        self._apply_loaded(loaded, source="restore", replace=True, quiet=True)
+        self._apply_loaded(loaded, source="restore", replace=True, quiet=True, file=model_file)
         self._slog("autosave_restore", accepted=True, n_plant=n_plant, n_soil=n_soil)
 
     def load_model_dialog(self):
@@ -1326,6 +1487,11 @@ class AnnotationApp:
             else:
                 notes.append(f"教師点を取り込みましたが、学習には各クラス 10 画素以上必要です"
                              f"（植物 {st['n_plant']} / 土壌 {st['n_soil']}）。")
+        self._prepare_dl(beside=file if ok else None)
+        if self.dl_helper is None and ok and file and dl.DLModel.open(
+                dl.weights_beside(file), portable, self.cache_long_side):
+            messagebox.showwarning("DL 補助", "このモデルは DL 補助と組み合わせて使われていましたが、この PC では DL 補助を使えません。\n"
+                                             "色だけ（RF）で判定するため、植被率は前回と変わります。")
         self._slog("model_load", source=source, kind=loaded.get("kind"), usable=ok,
                    n_matched=len(matched), n_unmatched=len(unmatched), file=os.path.basename(file) if file else None)
         self.update_annotation_counts()
@@ -1355,6 +1521,8 @@ class AnnotationApp:
         try:
             portable = annotations_to_portable(self.annotations)
             save_model_bundle(path, self.model, portable, self._autosave_extra())
+            if self._active_dl() is not None:
+                dl.copy_weights(self.dl_session.model.path, dl.weights_beside(path))
             save_annotations_json(os.path.splitext(path)[0] + "_annotations.json", portable, self._autosave_extra())
             self._slog("model_save", file=os.path.basename(path))
             messagebox.showinfo("保存", f"保存しました:\n{path}\n（教師点の JSON も隣に保存）")
@@ -1370,12 +1538,15 @@ class AnnotationApp:
             return
         if self._busy:
             return
+        if not self._wait_for_dl():
+            return
         annotated = set(self.annotation_images)
         targets = [p for p in self.image_paths if p not in annotated]
         if not targets:
             messagebox.showinfo("情報", "学習に使っていない画像がありません。")
             return
-        if len(targets) > 10:
+        dl_session, reasons = self._active_dl(), {}
+        if len(targets) > 10 and dl_session is None:
             targets = random.sample(targets, 10)
         self.preview_count += 1
         output_folder = self._app_dir("previews", f"preview_{self.preview_count}")
@@ -1384,8 +1555,13 @@ class AnnotationApp:
         self._busy = True
         t0 = time.time()
         try:
+            if len(targets) > 10:        # DL 補助が ON: 教師点を打つと効きそうな画像を選ぶ
+                reasons = dict(suggest.suggest(targets, self.model, dl_session, progress=self._show_batch_progress))
+                targets = list(reasons)
             results = run_batch(targets, self.model, output_folder, progress=self._show_batch_progress,
-                                title="プレビュー")
+                                title="プレビュー", dl=dl_session)
+            if dl_session is not None:
+                self._mark_preview(output_folder, targets, dl_session)
         except Exception as e:
             messagebox.showerror("エラー", f"プレビューに失敗しました:\n{e}")
             return
@@ -1393,12 +1569,31 @@ class AnnotationApp:
             self._busy = False
             self._show_batch_progress("")
         self._slog("preview_round", round=self.loop_round, n_images=len(targets),
-                   duration_s=round(time.time() - t0, 1))
-        self.review_results(output_folder, results)
+                   duration_s=round(time.time() - t0, 1), reasons=list(reasons.values()))
+        self.review_results(output_folder, results, reasons)
 
-    def review_results(self, result_folder, results=None):
-        """プレビュー結果を並べ、選んだ画像を「学習用の画像」に追加する"""
+    def _mark_preview(self, output_folder, targets, dl_session):
+        """プレビューの画像に、RF と DL が食い違う塊の色を描き足す（全画像の処理の判定画像には描かない）"""
+        for p in targets:
+            out = os.path.join(output_folder, os.path.basename(p))
+            if not os.path.exists(out):
+                continue
+            img, valid = load_image(p)
+            dl_mask = dl_session.mask(p)
+            if valid is not None:
+                dl_mask &= valid
+            marks = suggest.disagreement(segment_image(img, self.model, valid), dl_mask)
+            empty = Image.new("RGBA", (img.shape[1], img.shape[0]), (0, 0, 0, 0))
+            with Image.open(out) as im:
+                base = im.convert("RGBA")
+            Image.alpha_composite(base, suggest.mark(empty, *marks)).convert("RGB").save(out)
+
+    def review_results(self, result_folder, results=None, reasons=None):
+        """プレビュー結果を並べ、選んだ画像を「学習用の画像」に追加する。reasons: {画像: 選んだ理由}"""
         result_paths = sorted(glob.glob(os.path.join(result_folder, "*")))
+        if reasons:                      # 教師点を打つと効きそうな順に並べる
+            order = {os.path.basename(p): i for i, p in enumerate(reasons)}
+            result_paths.sort(key=lambda p: order.get(os.path.basename(p), len(order)))
         if not result_paths:
             messagebox.showinfo("情報", "レビュー対象の画像がありません。")
             return
@@ -1467,8 +1662,10 @@ class AnnotationApp:
             chk.image = tk_img
             chk.pack()
             cov = cov_by_path.get(original)
-            tk.Label(cell, text=f"{os.path.basename(original)}  " + (f"{cov:.1f}%" if cov is not None else "エラー"),
-                     font=("Yu Gothic UI", 8)).pack()
+            text = f"{os.path.basename(original)}  " + (f"{cov:.1f}%" if cov is not None else "エラー")
+            if reasons and original in reasons:
+                text += "\n" + reasons[original]
+            tk.Label(cell, text=text, font=("Yu Gothic UI", 8)).pack()
             cell.grid(row=i // 5, column=i % 5, padx=5, pady=5)
 
     def process_all(self):
@@ -1489,6 +1686,8 @@ class AnnotationApp:
             self.train_model_ui(source="process_all")
             if self.annotations_at_model != current:
                 return  # 学習できなかった（教師点の不足など。警告は train_model が出す）
+        if not self._wait_for_dl():
+            return
         ts = datetime.now().strftime("%Y%m%d_%H%M%S")
         run_dir = self._app_dir("results", f"run_{ts}", make=True)
         self._busy = True
@@ -1496,7 +1695,7 @@ class AnnotationApp:
             trained = self.model_annotations if self.model_annotations is not None else current
             out = run_full(self.image_folder, self.image_paths, self.model,
                            trained, run_dir,
-                           progress=self._show_batch_progress, extra_meta=self._autosave_extra())
+                           progress=self._show_batch_progress, extra_meta=self._autosave_extra(), dl=self._active_dl())
         except Exception as e:
             messagebox.showerror("致命的なエラー", f"全画像の処理中に予期せぬエラーが発生しました:\n{e}")
             return
@@ -1506,7 +1705,7 @@ class AnnotationApp:
         results = out["results"]
         errors = [r[2] for r in results if r[2] is not None]
         self._slog("batch", n_images=len(self.image_paths), n_errors=len(errors),
-                   duration_s=out["duration_s"], round=self.loop_round)
+                   duration_s=out["duration_s"], round=self.loop_round, dl=self._active_dl() is not None)
         if errors:
             messagebox.showwarning("警告", f"{len(errors)} 件のエラーがありました。Excel の「エラー」列を確認してください。\n"
                                           + "\n".join(errors[:5]))
@@ -1560,6 +1759,7 @@ class AnnotationApp:
                 self.model, self.model_info = None, {}
                 self.model_annotations = self.annotations_at_model = None
                 self._on_model_changed()
+                self._drop_dl()
                 self.show_inference.set(False)
             if v_results.get() and self.image_folder:
                 for sub in ("results", "runs", "previews"):  # runs は v3.1 以前の名前
@@ -1604,4 +1804,7 @@ class AnnotationApp:
             self.session_logger.close()
         except Exception:
             pass
+        if self.dl_helper is not None:
+            self._dl_job = None
+            self.dl_helper.close()
         self.root.destroy()
