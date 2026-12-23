@@ -4,7 +4,8 @@
 
 RF と U-Net の判定が塊で食い違う画像を優先する。両方が植物とした画素だけを植物にするので、
 食い違った所に本当の植物があれば見落としになる。葉の縁や葉と葉の間の細い食い違いは
-U-Net の塗り広げで、教師点を打っても得るものが少ないため数えない。
+U-Net の塗り広げで、教師点を打っても得るものが少ないため、画像を選ぶ計算では数えない。
+画面には、食い違う画素を削らずにすべて表示する。
 両方が同じように間違えた画像は食い違いに出ないので、無作為に選んだ画像も混ぜる。
 """
 
@@ -21,23 +22,23 @@ MIN_PERCENT = 0.5              # 食い違いがこれより小さい画像は�
 MAX_CANDIDATES = 400           # 枚数の多いフォルダでは、無作為に選んだこの枚数の中から探す
 WORK_SIDE = 512                # 食い違いを測るときの長辺の上限(px)
 CHUNK_PIXELS = 3_000_000
-COLOR_DL_ONLY, COLOR_RF_ONLY = (255, 225, 0, 130), (0, 90, 255, 130)
+COLOR_DL_ONLY, COLOR_RF_ONLY = (255, 225, 0, 65), (0, 90, 255, 85)      # 青は暗い地面で見えにくいので黄より濃く
 
 
 def clumps(mask):
-    """細い部分を除き、塊だけを残す。太さの基準は長辺の約4%（128px の画像で 5px）"""
+    """細い部分を除き、塊だけを残す（画像を選ぶ計算用。形が変わるので表示には使わない）。太さの基準は長辺の約4%（128px の画像で 5px）"""
     k = max(3, int(round(max(mask.shape) * 0.02)) * 2 - 1)
     kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))
     return cv2.morphologyEx(mask.astype(np.uint8), cv2.MORPH_OPEN, kernel).astype(bool)
 
 
 def disagreement(rf_mask, dl_mask):
-    """(RF だけが植物とした塊, DL だけが植物とした塊)"""
-    return clumps(rf_mask & ~dl_mask), clumps(dl_mask & ~rf_mask)
+    """(RF だけが植物とした画素, DL だけが植物とした画素)"""
+    return rf_mask & ~dl_mask, dl_mask & ~rf_mask
 
 
 def mark(overlay, rf_only, dl_only):
-    """判定のオーバーレイ（PIL RGBA）に、食い違う塊を色で描き足す"""
+    """判定のオーバーレイ（PIL RGBA）に、食い違う画素を色で描き足す"""
     from PIL import Image
     a = np.array(overlay)
     a[rf_only], a[dl_only] = COLOR_RF_ONLY, COLOR_DL_ONLY
@@ -81,7 +82,8 @@ def masks(paths, model, mask_dir=None, progress=None):
 
 def scores(paths, model, mask_dir, progress=None):
     """{画像: (RF だけの塊の割合%, DL だけの塊の割合%)}。読めない画像は含めない"""
-    return {path: tuple(100.0 * np.count_nonzero(m) / max(1, np.count_nonzero(valid)) for m in disagreement(rf, dl_mask))
+    return {path: tuple(100.0 * np.count_nonzero(clumps(m)) / max(1, np.count_nonzero(valid))
+                        for m in disagreement(rf, dl_mask))
             for path, rf, dl_mask, valid in masks(paths, model, mask_dir, progress)}
 
 
@@ -97,7 +99,7 @@ def suggest(paths, model, session, n=10, progress=None):
     s = scores(paths, model, session.mask_dir,
                (lambda k, total: progress(f"プレビュー: 食い違いを計算中 {k}/{total}")) if progress else None)
     picked = {}
-    for col, count, label in ((1, N_DL_ONLY, "黄（DLだけ植物）"), (0, N_RF_ONLY, "青（RFだけ植物）")):
+    for col, count, label in ((1, N_DL_ONLY, "黄の塊（DLだけ植物）"), (0, N_RF_ONLY, "青の塊（RFだけ植物）")):
         rest = sorted((p for p in s if p not in picked and s[p][col] >= MIN_PERCENT), key=lambda p: -s[p][col])
         for p in rest[:min(count, n - len(picked))]:
             picked[p] = f"{label} {s[p][col]:.1f}%"

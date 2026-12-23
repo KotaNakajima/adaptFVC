@@ -1258,7 +1258,7 @@ class AnnotationApp:
             elif self.model is None:
                 text = "ON。学習(T)のあと、続けてDLも学習します（約1分）。"
             elif self.dl_session is not None:
-                text = "適用中。赤=植物。黄=DLだけ・青=RFだけの塊は植物に数えません（誤りなら教師点を打つ）。"
+                text = "適用中。赤=植物。黄=DLだけ・青=RFだけの所は植物に数えません（誤りなら教師点を打つ）。"
             else:
                 text = "DLを準備中...（この間の表示はRFだけの判定）"
         lbl.config(text=text, fg=UI_COLORS["warn"] if warn else UI_COLORS["note"])
@@ -1672,7 +1672,7 @@ class AnnotationApp:
         self.review_results(output_folder, results, reasons)
 
     def _mark_preview(self, output_folder, targets, dl_session):
-        """プレビューの画像に、RF と DL が食い違う塊の色を描き足す（全画像の処理の判定画像には描かない）"""
+        """プレビューの画像に、RF と DL が食い違う画素の色を描き足す（全画像の処理の判定画像には描かない）"""
         for p in targets:
             out = os.path.join(output_folder, os.path.basename(p))
             if not os.path.exists(out):

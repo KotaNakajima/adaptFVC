@@ -103,6 +103,10 @@ def main(src, clicks, keep=None):
     both = predict_mask(img, app.model) & dl.read_mask(app.dl_session.mask_dir, path)
     check("推論表示 = RF と DL の共通部分", abs(cov - calculate_coverage(both, valid)) < 1e-9 and cov <= rf_cov,
           f"RF {rf_cov:.1f} → 組み合わせ {cov:.1f}")
+    rf, dlm = predict_mask(img, app.model), dl.read_mask(app.dl_session.mask_dir, path)
+    ov = np.array(app.infer_cache[path][0])
+    check("食い違う画素を削らずに表示する", all(np.array_equal((ov == c).all(-1), m) for c, m in
+          ((suggest.COLOR_DL_ONLY, dlm & ~rf), (suggest.COLOR_RF_ONLY, rf & ~dlm))), f"黄 {(dlm & ~rf).sum()} 青 {(rf & ~dlm).sum()} 画素")
     first = app.dl_session
 
     app.dl_on.set(False); app._on_dl_toggle(); wait(root, lambda: idle(app))
@@ -118,7 +122,7 @@ def main(src, clicks, keep=None):
     sc = suggest.scores(free, app.model, app.dl_session.mask_dir)
     one = max(free, key=lambda p: sum(sc[p]))                # まとめて計算した値が、1枚ずつの判定と同じか
     img1, dl1 = load_image(one)[0], dl.read_mask(app.dl_session.mask_dir, one)
-    alone = tuple(100.0 * m.mean() for m in suggest.disagreement(predict_mask(img1, app.model), dl1))
+    alone = tuple(100.0 * suggest.clumps(m).mean() for m in suggest.disagreement(predict_mask(img1, app.model), dl1))
     check("食い違いの計算", np.allclose(sc[one], alone), f"RFだけ {alone[0]:.2f}% DLだけ {alone[1]:.2f}%")
     kinds = [v.split("（")[0] for v in seen.values()]
     best = max(free, key=lambda p: sc[p][1])
