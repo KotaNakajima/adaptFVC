@@ -114,23 +114,21 @@ def main(src, clicks, keep=None):
     app.dl_on.set(True); app._on_dl_toggle(); wait(root, lambda: idle(app))
     check("ON に戻すとすぐ使える（学習し直さない）", app.dl_session is first and abs(app.infer_cache[path][1] - cov) < 1e-9)
 
-    seen = {}
-    review = app.review_results
-    app.review_results = lambda folder, res, reasons=None: (seen.update(reasons or {}), review(folder, res, reasons))[1]
-    app.preview()
     free = [p for p in app.image_paths if p not in set(app.annotation_images)]
+    app.preview()
+    seen = dict(app.candidates)
     sc = suggest.scores(free, app.model, app.dl_session.mask_dir)
     one = max(free, key=lambda p: sum(sc[p]))                # まとめて計算した値が、1枚ずつの判定と同じか
     img1, dl1 = load_image(one)[0], dl.read_mask(app.dl_session.mask_dir, one)
     alone = tuple(100.0 * suggest.clumps(m).mean() for m in suggest.disagreement(predict_mask(img1, app.model), dl1))
     check("食い違いの計算", np.allclose(sc[one], alone), f"RFだけ {alone[0]:.2f}% DLだけ {alone[1]:.2f}%")
-    kinds = [v.split("（")[0] for v in seen.values()]
+    kinds = list(seen.values())
     best = max(free, key=lambda p: sc[p][1])
     check("プレビューは食い違いの大きい画像を選ぶ", len(seen) == 10 and set(seen) <= set(free) and kinds.count("無作為") >= 3
           and (sc[best][1] < suggest.MIN_PERCENT or next(iter(seen)) == best), list(seen.values()))
-    check("プレビュー", len(glob.glob(os.path.join(folder, "adaptFVC", "previews", "preview_1", "*"))) == 10 and not errors())
-    for w in [w for w in root.winfo_children() if isinstance(w, tk.Toplevel)]:
-        w.destroy()
+    wait(root, lambda: idle(app))
+    check("プレビューの1枚目が、食い違いの色つきで表示される", app.current_image_path == next(iter(seen)) and not errors()
+          and app.current_image_path in app.infer_cache, app.nav_label.cget("text"))
     t0 = time.time()
     app.process_all()
     run, fvc, info, meta = read_run(folder)

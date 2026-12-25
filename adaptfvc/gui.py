@@ -24,7 +24,7 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont, ImageTk
 
 from adaptfvc import __copyright__, __url__, __version__, dl, goal, imagecache, suggest
-from adaptfvc.batch import run_batch, run_full
+from adaptfvc.batch import run_full
 from adaptfvc.core import (
     calculate_coverage,
     create_overlay_from_mask,
@@ -103,7 +103,8 @@ class AnnotationApp:
         self.annotations_at_model = None
         self.model_info = {}
         self.loop_round = 0              # 学習の回数（学習→確認→教師点の追加 の周回）
-        self.preview_count = 0
+        self.candidates = {}             # プレビューで選んだ画像 {画像: 選んだ理由}。学習すると片付ける
+        self.previewed = set()           # いまのモデルでプレビューした画像
         self.batch_mode = False
 
         # --- 表示 ---
@@ -175,6 +176,9 @@ class AnnotationApp:
         left_panel = tk.Frame(main_frame)
         left_panel.pack(side=tk.LEFT, fill=tk.Y, padx=(0, 10))
         self.setup_left_panel(left_panel)
+        left_panel.update_idletasks()
+        left_panel.config(width=left_panel.winfo_reqwidth())
+        left_panel.pack_propagate(False)       # 中の文が変わっても幅を変えない
 
         right_panel = tk.Frame(main_frame, width=200, relief=tk.RIDGE, borderwidth=2)
         right_panel.pack(side=tk.RIGHT, fill=tk.Y, padx=(10, 0))
@@ -294,6 +298,10 @@ class AnnotationApp:
         # 高さは2行に固定する（文が変わるたびに下のボタンが動かないように）。文に半角スペースを入れない（_note_label と同じ理由）
         self.goal_label = tk.Label(f1, text="", font=("Yu Gothic UI", 9, "bold"), fg=UI_COLORS["accent"],
                                    wraplength=250, justify=tk.LEFT, height=2, anchor=tk.NW)
+        # 幅いっぱいに広がったときの大きさを先に取っておく。文の数字が変わるたびに左の欄が1〜2画素伸び縮みすると、
+        # 画像の欄も動いて画像が揺れる
+        extra = 2 * sum(int(str(self.goal_label.cget(k))) for k in ("padx", "bd", "highlightthickness"))
+        tk.Frame(f1, width=250 + extra, height=0).pack(anchor=tk.W)
         self.goal_label.pack(anchor=tk.W, pady=(2, 0))
         row0 = tk.Frame(f1)
         row0.pack(fill=tk.X, pady=(4, 0))
@@ -334,7 +342,7 @@ class AnnotationApp:
             self.dl_status_label.pack(anchor=tk.W)
             self._update_dl_status()
         tk.Button(f2, text="プレビュー（未注釈の画像 10 枚）", command=self.preview).pack(fill=tk.X, pady=(6, 2))
-        self._note_label(f2, "うまく分類できていない画像を選び、教師点を足して再学習。").pack(anchor=tk.W)
+        self._note_label(f2, "候補を1枚ずつ見て、教師点を足して再学習。").pack(anchor=tk.W)
         self.latest_coverage_label = tk.Label(f2, text="最新の植被率: -",
                                               font=("Yu Gothic UI", 12, "bold"), fg=UI_COLORS["accent"])
         self.latest_coverage_label.pack(anchor=tk.W, pady=(6, 0))
@@ -457,7 +465,9 @@ class AnnotationApp:
         self.image_folder = folder
         self.annotations, self.annotation_groups = {}, {}
         self.model, self.model_info = None, {}
-        self.loop_round, self.preview_count = 0, 0
+        self.loop_round = 0
+        self.candidates, self.previewed = {}, set()
+        self._reset_seq_state()
         self.show_inference.set(False)
         self._on_model_changed()
         self._drop_dl()
@@ -620,6 +630,11 @@ class AnnotationApp:
                 rect_id = thumb.create_rectangle(bbox[0] - 2, bbox[1] - 2, bbox[2] + 2, bbox[3] + 2,
                                                  fill='white', outline='')
                 thumb.tag_lower(rect_id, text_id)
+            if path in self.candidates:
+                tag = thumb.create_text(6, h - 5, text=self._candidate_text(path), anchor="sw", fill="white",
+                                        font=("Yu Gothic UI", 8, "bold"))
+                x0, y0, x1, y1 = thumb.bbox(tag)
+                thumb.tag_lower(thumb.create_rectangle(x0 - 3, y0, x1 + 3, y1, fill=UI_COLORS["accent"], outline=""), tag)
             thumb.bind("<Button-1>", lambda e, idx=i: self.display_image(idx))
             thumb.bind("<Button-3>", self.on_thumbnail_right_click)
             thumb.pack(pady=5)
@@ -651,8 +666,10 @@ class AnnotationApp:
 
     def _append_annotation_images(self, new_paths):
         """「学習用の画像」に追加する。既存の並びは変えず、新しい画像は一覧の一番下に合流させる
-        （プレビューで見つけて追加した画像が、代表画像の間に紛れ込まないように）"""
+        （あとから追加した画像が、代表画像の間に紛れ込まないように）"""
         order = {p: i for i, p in enumerate(self.image_paths)}
+        for p in new_paths:                 # 候補だった画像も、以後は学習用の画像として残す
+            self.candidates.pop(p, None)
         existing = set(self.annotation_images)
         added = [p for p in sorted(set(new_paths), key=lambda p: order.get(p, 10 ** 9)) if p not in existing]
         self.annotation_images = list(self.annotation_images) + added
@@ -662,6 +679,7 @@ class AnnotationApp:
         if image_path not in self.annotation_images:
             return
         self.annotation_images.remove(image_path)
+        self.candidates.pop(image_path, None)
         self.display_thumbnails()
         if self.current_image_path == image_path:
             if self.annotation_images:
@@ -714,8 +732,9 @@ class AnnotationApp:
             except ValueError:
                 self.current_image_index = -1
         self._update_nav_label()
-        self._reset_seq_state()
-        self.seq_image_path = self.current_image_path
+        if self.seq_image_path != self.current_image_path:     # 同じ画像の描き直し（拡大・推論の完了など）では続ける
+            self._reset_seq_state()
+            self.seq_image_path = self.current_image_path
 
         auto_infer_path = None
         if overlay_pil_image is None and self.show_inference.get() and self._model_ready():
@@ -784,8 +803,17 @@ class AnnotationApp:
         if auto_infer_path is not None:
             self._request_inference(auto_infer_path, auto=True)
 
+    def _candidate_text(self, path):
+        return f"候補 {list(self.candidates).index(path) + 1}/{len(self.candidates)}"
+
     def _update_nav_label(self):
         total = len(self.annotation_images)
+        if self.current_image_path in self.candidates:
+            reason = self.candidates[self.current_image_path]
+            self.nav_label.config(text=self._candidate_text(self.current_image_path) + (f"（{reason}）" if reason else ""),
+                                  fg=UI_COLORS["accent"])
+            return
+        self.nav_label.config(fg="black")
         if self.current_image_index >= 0 and total > 0:
             self.nav_label.config(text=f"{self.current_image_index + 1} / {total}")
         else:
@@ -1002,7 +1030,7 @@ class AnnotationApp:
             if n_imgs < done:
                 text += f"完了の目安まで、あと画像{done - n_imgs}枚"
         elif n_imgs < done:
-            text = f"完了の目安まで、あと画像{done - n_imgs}枚。プレビューで選んで教師点を足します。"
+            text = f"完了の目安まで、あと画像{done - n_imgs}枚。プレビューの画像に教師点を足します。"
         elif self.dl_on.get() and self.dl_session is None:
             text = "DLの学習後に、植被率の動きを調べます。"
         else:
@@ -1076,6 +1104,7 @@ class AnnotationApp:
         for _ in range(min(n, len(ann_list))):
             ann_list.pop()
             removed += 1
+        self._reset_seq_state()              # 消した点から線がつながらないように
         self._slog("undo", n_points=removed, source=source)
         self.update_annotation_counts()
         self.display_thumbnails()
@@ -1419,6 +1448,8 @@ class AnnotationApp:
         self.model_info = {"source": "train", "at": datetime.now().strftime("%H:%M:%S"),
                            "n_plant": st["n_plant"], "n_soil": st["n_soil"], "n_images": st["n_images"],
                            "n_skipped_invalid": st["n_skipped_invalid"], "saved": False}
+        self._clear_candidates()
+        self.previewed = set()
         self._on_model_changed()
         self._autosave_model()
         self._update_model_status()
@@ -1539,12 +1570,15 @@ class AnnotationApp:
         教師点はファイル名で現フォルダの画像に対応付け、モデルがこの環境で使えなければ学習し直す"""
         portable = loaded.get("annotations", {})
         annotations, matched, unmatched = portable_to_annotations(portable, self.image_paths)
+        self._reset_seq_state()
         if replace:
             self.annotations, self.annotation_groups = {}, {}
         for p, pts in annotations.items():
             self.annotations.setdefault(p, []).extend(pts)
             self.annotation_groups.setdefault(p, []).extend(click_groups(pts))
         self._append_annotation_images(annotations.keys())
+        self._clear_candidates()
+        self.previewed = set()
 
         ok, reason = model_is_usable(loaded)
         notes = []
@@ -1639,133 +1673,54 @@ class AnnotationApp:
             return
         if not self._wait_for_dl():
             return
-        annotated = set(self.annotation_images)
-        targets = [p for p in self.image_paths if p not in annotated]
+        # 教師点を打たなかった前回の候補は、いまのモデルで見終えた画像として選び直さない（残りが無くなれば最初から）
+        used = {p for p in self.annotation_images if p not in self.candidates or self.annotations.get(p)}
+        rest = [p for p in self.image_paths if p not in used]
+        targets = [p for p in rest if p not in self.previewed] or rest
         if not targets:
             messagebox.showinfo("情報", "学習に使っていない画像がありません。")
             return
-        dl_session, reasons = self._active_dl(), {}
-        if len(targets) > 10 and dl_session is None:
-            targets = random.sample(targets, 10)
-        self.preview_count += 1
-        output_folder = self._app_dir("previews", f"preview_{self.preview_count}")
-        if os.path.exists(output_folder):
-            shutil.rmtree(output_folder)
+        dl_session = self._active_dl()
         self._busy = True
         t0 = time.time()
         try:
-            if len(targets) > 10:        # DL 補助が ON: 教師点を打つと効きそうな画像を選ぶ
-                reasons = dict(suggest.suggest(targets, self.model, dl_session, progress=self._show_batch_progress))
-                targets = list(reasons)
-            results = run_batch(targets, self.model, output_folder, progress=self._show_batch_progress,
-                                title="プレビュー", dl=dl_session)
-            if dl_session is not None:
-                self._mark_preview(output_folder, targets, dl_session)
+            if dl_session is not None and len(targets) > 10:     # 教師点を打つと効きそうな画像を、その順に選ぶ
+                picked = dict(suggest.suggest(targets, self.model, dl_session, progress=self._show_batch_progress))
+            else:
+                picked = dict.fromkeys(random.sample(targets, min(10, len(targets))), "")
         except Exception as e:
             messagebox.showerror("エラー", f"プレビューに失敗しました:\n{e}")
             return
         finally:
             self._busy = False
             self._show_batch_progress("")
-        self._slog("preview_round", round=self.loop_round, n_images=len(targets),
-                   duration_s=round(time.time() - t0, 1), reasons=list(reasons.values()))
-        self.review_results(output_folder, results, reasons)
-
-    def _mark_preview(self, output_folder, targets, dl_session):
-        """プレビューの画像に、RF と DL が食い違う画素の色を描き足す（全画像の処理の判定画像には描かない）"""
-        for p in targets:
-            out = os.path.join(output_folder, os.path.basename(p))
-            if not os.path.exists(out):
-                continue
-            img, valid = load_image(p)
-            dl_mask = dl_session.mask(p)
-            if valid is not None:
-                dl_mask &= valid
-            marks = suggest.disagreement(segment_image(img, self.model, valid), dl_mask)
-            empty = Image.new("RGBA", (img.shape[1], img.shape[0]), (0, 0, 0, 0))
-            with Image.open(out) as im:
-                base = im.convert("RGBA")
-            Image.alpha_composite(base, suggest.mark(empty, *marks)).convert("RGB").save(out)
-
-    def review_results(self, result_folder, results=None, reasons=None):
-        """プレビュー結果を並べ、選んだ画像を「学習用の画像」に追加する。reasons: {画像: 選んだ理由}"""
-        result_paths = sorted(glob.glob(os.path.join(result_folder, "*")))
-        if reasons:                      # 教師点を打つと効きそうな順に並べる
-            order = {os.path.basename(p): i for i, p in enumerate(reasons)}
-            result_paths.sort(key=lambda p: order.get(os.path.basename(p), len(order)))
-        if not result_paths:
-            messagebox.showinfo("情報", "レビュー対象の画像がありません。")
+        self._slog("preview_round", round=self.loop_round, n_images=len(picked),
+                   duration_s=round(time.time() - t0, 1), reasons=list(picked.values()))
+        if not picked:
+            messagebox.showinfo("情報", "プレビューできる画像がありません。")
             return
-        win = tk.Toplevel(self.root)
-        win.title("プレビュー（うまく分類できていない画像を選んで「学習用の画像に追加」）")
-        # 画面の大きさに合わせて窓を決め、必ず画面内に置く（下のボタンが画面外に出ないように）
-        sw, sh = win.winfo_screenwidth(), win.winfo_screenheight()
-        ww, wh = min(1000, sw - 40), min(750, sh - 120)
-        win.geometry(f"{ww}x{wh}+{max(0, (sw - ww) // 2)}+{max(0, min(40, sh - wh - 80))}")
-        win.minsize(500, 300)
-        # ボタン列を先に pack して高さを確保する（後から pack すると窓が小さいとき潰れる）
-        bottom = tk.Frame(win)
-        bottom.pack(fill="x", side="bottom", pady=8)
-        top = tk.Frame(win)
-        top.pack(fill="both", expand=True, padx=5, pady=5)
-        canvas = tk.Canvas(top)
-        sb = tk.Scrollbar(top, orient="vertical", command=canvas.yview)
-        frame = tk.Frame(canvas)
-        frame.bind("<Configure>", lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
-        canvas.create_window((0, 0), window=frame, anchor="nw")
-        canvas.configure(yscrollcommand=sb.set)
-        canvas.pack(side="left", fill="both", expand=True)
-        sb.pack(side="right", fill="y")
-        win.bind("<MouseWheel>", lambda e: canvas.yview_scroll(-1 if e.delta > 0 else 1, "units"))
-        selected = {}
-        cov_by_path = {r[0]: r[1] for r in (results or [])}
+        self._clear_candidates()
+        self.candidates = picked
+        self.previewed.update(picked)
+        self.annotation_images = list(self.annotation_images) + list(picked)
+        self.display_thumbnails()
+        self.show_inference.set(True)
+        first = next(iter(picked))
+        self.display_image(first)
+        self._scroll_thumbnails_to(first)
 
-        def add_selected():
-            if not selected:
-                messagebox.showinfo("情報", "画像が選択されていません。")
-                return
-            # 追加した画像はサムネイル列の一番下に合流する（既存の並びは変えない）
-            self._append_annotation_images(selected)
-            self.display_thumbnails()
-            self.show_inference.set(True)
-            self.display_image(list(selected)[-1])
-            self._slog("preview_add", n=len(selected))
-            win.destroy()
-            # 右のサムネイル列を、追加した画像（一番下）までスクロールする
-            self._scroll_thumbnails_to(list(selected)[0])
-
-        tk.Button(bottom, text="学習用の画像に追加", command=add_selected, font=("Helvetica", 12)).pack(side="left", expand=True, padx=20)
-        tk.Button(bottom, text="閉じる", command=win.destroy, font=("Helvetica", 12)).pack(side="right", expand=True, padx=20)
-
-        by_basename = {os.path.basename(p): p for p in self.image_paths}
-        for i, res_path in enumerate(result_paths):
-            original = by_basename.get(os.path.basename(res_path))
-            if original is None or not os.path.exists(original):
-                continue
-            try:
-                img = Image.open(res_path)
-                img.thumbnail((180, 180))
-                tk_img = ImageTk.PhotoImage(img)
-            except Exception:
-                continue
-            var = tk.BooleanVar()
-
-            def on_check(p=original, v=var):
-                if v.get():
-                    selected[p] = True
-                else:
-                    selected.pop(p, None)
-            cell = tk.Frame(frame)
-            chk = tk.Checkbutton(cell, image=tk_img, variable=var, command=on_check,
-                                 indicatoron=False, selectcolor="yellow", bd=3)
-            chk.image = tk_img
-            chk.pack()
-            cov = cov_by_path.get(original)
-            text = f"{os.path.basename(original)}  " + (f"{cov:.1f}%" if cov is not None else "エラー")
-            if reasons and original in reasons:
-                text += "\n" + reasons[original]
-            tk.Label(cell, text=text, font=("Yu Gothic UI", 8)).pack()
-            cell.grid(row=i // 5, column=i % 5, padx=5, pady=5)
+    def _clear_candidates(self):
+        """プレビューの候補を片付ける。教師点を打った画像は学習用の画像として残し、打たなかった画像は列から外す"""
+        if not self.candidates:
+            return
+        kept = [p for p in self.candidates if self.annotations.get(p)]
+        dropped = set(self.candidates) - set(kept)
+        self._slog("preview_done", n_images=len(self.candidates), n_annotated=len(kept))
+        self.candidates = {}
+        self.annotation_images = [p for p in self.annotation_images if p not in dropped]
+        if self.current_image_path in dropped and self.annotation_images:
+            self.current_image_path = kept[-1] if kept else self.annotation_images[0]
+        self.display_thumbnails()
 
     def process_all(self):
         if self.model is None:
@@ -1849,6 +1804,7 @@ class AnnotationApp:
         btns.pack(fill=tk.X, pady=10)
 
         def do_reset():
+            self._reset_seq_state()
             if v_all.get():
                 self.annotations, self.annotation_groups = {}, {}
             elif v_cur.get() and self.current_image_path:

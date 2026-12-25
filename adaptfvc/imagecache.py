@@ -5,7 +5,6 @@
 出力はすべて <画像フォルダ>/adaptFVC/ 配下に置き、原本には一切触れない:
     cache/      縮小版 (resized_<長辺>/) と resize_choice.json
     results/    全画像の処理の結果一式 (run_<日時>/。v3.1 以前は runs/)
-    previews/   プレビュー
     models/     自動保存のモデルと教師点
     logs/       作業ログ (session_*.jsonl)
 """

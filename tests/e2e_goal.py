@@ -77,6 +77,28 @@ def main():
     text = lambda: app.goal_label.cget("text")
     train = lambda: (app.train_model_ui(), settle())
     check("何も打っていないとき", "画像5枚・植物25クリック・土壌25クリック" in text(), text())
+
+    sizes, shown = set(), text()                 # 文の数字が変わっても画像の欄が動かない（動くと画像が揺れる）
+    for p in range(1, 26):
+        for i in range(1, 6):
+            app.goal_label.config(text=f"👉学習の目安まで、あと画像{i}枚・植物{p}クリック・土壌25クリック")
+            root.update_idletasks()
+            sizes.add((app.image_canvas.winfo_width(), app.image_canvas.winfo_height()))
+    app.goal_label.config(text=shown)
+    check("目安の文が変わっても画像の欄の大きさは同じ", len(sizes) == 1, sizes)
+
+    def tap(x, y):
+        e = tk.Event(); e.x, e.y = x, y
+        app.on_image_click(e)
+    here = app.current_image_path
+    tap(100, 100); tap(130, 100)
+    app.display_image(here); app.on_mousewheel_zoom(app._fake_wheel_event(120)); app.on_zoom_reset()
+    check("同じ画像を描き直しても連続注釈は続く", app.seq_count == 2, app.seq_count)
+    app.undo_last_annotation()
+    check("取り消すと連続注釈は最初から", app.seq_count == 0, app.seq_count)
+    tap(100, 130); app.navigate_next()
+    check("画像を移ると連続注釈は最初から", app.seq_count == 0, app.seq_count)
+    app.annotations, app.annotation_groups = {}, {}
     for i in range(4):
         click(app, i)
     check("途中", "画像1枚・植物5クリック・土壌5クリック" in text(), text())

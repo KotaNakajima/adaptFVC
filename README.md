@@ -51,7 +51,6 @@ Supported image formats are JPEG, PNG, and 8-bit TIFF. Geographic information in
                         model_<date>_<time>.pkl                 the model used
                         annotations_<date>_<time>.json          its training points
                         run_metadata.json                       versions and settings
-   previews/            preview results
    logs/                work log (never sent anywhere)
 ```
 

@@ -99,7 +99,7 @@ def suggest(paths, model, session, n=10, progress=None):
     s = scores(paths, model, session.mask_dir,
                (lambda k, total: progress(f"プレビュー: 食い違いを計算中 {k}/{total}")) if progress else None)
     picked = {}
-    for col, count, label in ((1, N_DL_ONLY, "黄の塊（DLだけ植物）"), (0, N_RF_ONLY, "青の塊（RFだけ植物）")):
+    for col, count, label in ((1, N_DL_ONLY, "黄の塊"), (0, N_RF_ONLY, "青の塊")):
         rest = sorted((p for p in s if p not in picked and s[p][col] >= MIN_PERCENT), key=lambda p: -s[p][col])
         for p in rest[:min(count, n - len(picked))]:
             picked[p] = f"{label} {s[p][col]:.1f}%"

@@ -279,32 +279,37 @@ def main():
     for p in (removed[0], removed[2]):
         app.remove_from_annotation_images(p)
     root.update()
+    learn = list(app.annotation_images)
     n_top = len([w for w in root.winfo_children() if isinstance(w, tk.Toplevel)])
+    app.thumbnail_canvas.yview_moveto(0.0)
     t0 = time.time()
     app.preview(); pump(root, 0.5)
-    tops = [w for w in root.winfo_children() if isinstance(w, tk.Toplevel)]
-    n_prev = len(glob.glob(os.path.join(SMOKE, "adaptFVC", "previews", "preview_1", "*")))
-    check("preview opens review window with 3 images", len(tops) == n_top + 1 and n_prev == 3, f"tops={len(tops)-n_top} files={n_prev}")
-    check("preview is fast (sequential, <20s)", time.time() - t0 < 20, f"{time.time()-t0:.1f}s")
-    pw = [w for w in tops if isinstance(w, tk.Toplevel)][-1]
-    pw.update()
-    sw, sh = pw.winfo_screenwidth(), pw.winfo_screenheight()
-    check("preview window fits on screen",
-          pw.winfo_y() >= 0 and pw.winfo_y() + pw.winfo_height() <= sh and pw.winfo_x() + pw.winfo_width() <= sw,
-          (pw.winfo_x(), pw.winfo_y(), pw.winfo_width(), pw.winfo_height(), sw, sh))
-    # 1枚選んで「教える画像に追加」→ サムネイル列の一番下に入り、列がそこまでスクロールする
-    app.thumbnail_canvas.yview_moveto(0.0)
-    chk = [w for w in pw.winfo_children()[1].winfo_children()[0].winfo_children()[0].winfo_children()]
-    btns = [b for cell in chk for b in cell.winfo_children() if isinstance(b, tk.Checkbutton)]
-    btns[0].invoke()
-    add_btn = [b for b in pw.winfo_children()[0].winfo_children() if isinstance(b, tk.Button)][0]
-    add_btn.invoke(); root.update()
+    cand = list(app.candidates)
+    check("preview adds 3 candidates to the main screen, no window",
+          sorted(cand) == sorted(removed) and app.annotation_images == learn + cand
+          and len([w for w in root.winfo_children() if isinstance(w, tk.Toplevel)]) == n_top, len(cand))
+    check("preview is fast (<20s)", time.time() - t0 < 20, f"{time.time()-t0:.1f}s")
+    check("first candidate is shown with inference on", app.current_image_path == cand[0] and app.show_inference.get()
+          and app.nav_label.cget("text") == "候補 1/3", app.nav_label.cget("text"))
     v0, v1 = app.thumbnail_canvas.yview()
-    check("preview add -> appended at bottom & thumbnails scrolled down",
-          app.annotation_images[-1] == app.current_image_path and v1 > 0.99, (round(v0, 2), round(v1, 2)))
-    app.remove_from_annotation_images(app.annotation_images[-1])
-    for w in [w for w in root.winfo_children() if isinstance(w, tk.Toplevel)]:
-        w.destroy()
+    check("thumbnails scrolled to the candidates", v0 > 0, (round(v0, 2), round(v1, 2)))
+    app.navigate_next(); root.update()
+    check("next goes to candidate 2", app.current_image_path == cand[1] and app.nav_label.cget("text") == "候補 2/3")
+    app.preview(); pump(root, 0.3)
+    check("all seen -> preview starts over with the same images", sorted(app.candidates) == sorted(cand)
+          and app.annotation_images[:-3] == learn)
+    cand = list(app.candidates)
+    app.display_image(cand[1]); n_pts = len(app.annotations.get(cand[1], []))
+    app._append_annotation_points(cand[1], "soil", [(0.5, 0.5)])
+    app.display_image(cand[2])
+    app.train_model_ui(); pump(root, 0.3)
+    check("training keeps the annotated candidate and drops the others",
+          app.annotation_images == learn + [cand[1]] and not app.candidates and app.current_image_path == cand[1]
+          and "候補" not in app.nav_label.cget("text"), app.nav_label.cget("text"))
+    app.undo_last_annotation()
+    check("undo removes the point", len(app.annotations.get(cand[1], [])) == n_pts)
+    app.train_model_ui(); pump(root, 0.3)
+    app.remove_from_annotation_images(cand[1])
     root.update()
 
     # 全画像の処理（multiprocessing）
